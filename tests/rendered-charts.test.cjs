@@ -42,6 +42,35 @@ const branches = ["RAG", "Indexing 索引构建Document LoaderText SplitterEmbed
     "Retrieval 知识检索User QuerySimilarity SearchTop-KReranking", "Generation 答案生成PromptContextLLMFinal Answer"];
 const chart = (id, kind, labels) => "#" + id + "{}#" + id + " ." + kind + "{fill:red;}" + labels;
 
+test("pastes ChatGPT display equations as separate blocks even when prose touches the delimiters", () => {
+    const norm = String.raw`\hat{\mathbf a}=\frac{\mathbf a}{\|\mathbf a\|}`;
+    const dot = String.raw`\hat{\mathbf a}\cdot\hat{\mathbf b}=\operatorname{cosine}(\mathbf a,\mathbf b)`;
+    const distance = String.raw`\|\hat{\mathbf a}-\hat{\mathbf b}\|^2=2-2\operatorname{cosine}(\mathbf a,\mathbf b)`;
+    const input = ["长度为 \\(1\\)：", "\\[ " + norm + " \\]那么：", "\\[" + dot + "\\]此时，点积等于余弦相似度。",
+        "而且：\\[\n    " + distance + "\n\\]所以：", "- 最大点积。"];
+    assert.equal(paste(input.join("\r\n\r\n")), ["长度为 ${1}$：", "$$\n" + norm + "\n$$", "那么：",
+        "$$\n" + dot + "\n$$", "此时，点积等于余弦相似度。", "而且：", "$$\n" + distance + "\n$$", "所以：", "- 最大点积。"].join("\n\n"));
+});
+
+test("uses clipboard Markdown for math and preserves code samples, escaped delimiters and existing math", () => {
+    const literals = ["`\\[示例\\]`", "~~~latex\n\\[代码\\]\n~~~", "    \\(缩进代码\\)",
+        "\\\\[literal\\\\]", "$x$", "$$\n\\text{\\(literal\\)}\n$$", "\\[未闭合", "价格 $20"];
+    const markup = ["## 标题", "点积 \\(a\\cdot b\\) 与 \\(c\\)", ...literals].join("\n\n");
+    assert.equal(paste("标题 点积与示例", {markdown: markup}), markup.replace("\\(a\\cdot b\\) 与 \\(c\\)", "$a\\cdot b$ 与 $c$"));
+    assert.equal(paste("> 1. 定义\\[x\\]所以"), "> 1. 定义\n>    \n>    $$\n>    x\n>    $$\n>    \n>    所以");
+});
+
+test("recovers one Markdown escape layer in exported embedding equations and their parameter list", () => {
+    const input = String.raw`\\[ \\mathbf v \= f\_\\theta(\\text{text}) \\in \\mathbb R\^d \\]其中：` +
+        "\n\n- " + String.raw`\\(f\_\\theta\\)：Embedding 模型，\\(\\theta\\) 代表模型参数。` +
+        "\n- " + String.raw`\\(d\\)：向量维度。`;
+    const expected = "$$\n" + String.raw`\mathbf v = f_\theta(\text{text}) \in \mathbb R^d` +
+        "\n$$\n\n其中：\n\n- " + String.raw`$f_\theta$：Embedding 模型，$\theta$ 代表模型参数。` + "\n- $d$：向量维度。";
+    assert.equal(paste(input), expected);
+    assert.equal(paste("向量维度", {markdown: input}), expected);
+    assert.equal(paste("`" + input.split("\n")[0] + "`"), "`" + input.split("\n")[0] + "`");
+});
+
 test("changes of id, last selector and line breaks preserve both diagram boundaries", () => {
     const css = '\\#chatgpt-mermaid-\\_fresh\\_\n{\nfont-family:"x}";\n\n/* } */\ncolor:red;\n}' +
         '@media screen{rect{fill:red;}}#chatgpt-mermaid-\\_fresh\\_ .flowchart-link{color:red;}';

@@ -315,6 +315,89 @@ function readRenderedChart(text, start, selector, missing, heading) {
     };
 }
 
+const texOpening = /\\[([]/;
+const mathHTML = /(?:\bkatex\b|<math\b|data-math[=\s]|\\[([])/i;
+const mathMarkdown = /\\[([]|\$\$|\$[^\s$][^$\n]*\$/;
+// Some Markdown exporters escape both the TeX backslashes and punctuation.
+// Only decode that layer when a delimited expression shows evidence of it.
+const escapedTexExport = /\\\\[([](?:(?!\\\\[()[\]])[^\n])*(?:\\\\[a-zA-Z]+|\\[_^=])/;
+const mathTokens = new RegExp([
+    /(`+)(?!`)[\s\S]*?(?<!`)\1(?!`)/, // Code span with matching backtick runs
+    /\\\\\(((?:(?!\\\\[()])[^\n])*)\\\\\)/,
+    /\\\\\[((?:(?!\\\\[\[\]])[\s\S])*)\\\\\]/,
+    /\\[\\`$]/,                         // Escaped punctuation
+    /\$\$[\s\S]*?\$\$|\$(?!\s)(?:\\.|[^$\n\\])+?(?<!\s)\$/,
+    /\\\(((?:[^\\\n]|\\[^()\n])*)\\\)/,    // \(inline\)
+    /\\\[((?:[^\\]|\\[^\[\]])*)\\\]/       // \[display\], possibly multiline
+].map(pattern => pattern.source).join("|"), "g");
+
+// Work on one paragraph at a time. Markdown code spans, existing dollar math
+// and escaped backslashes are literals, including delimiters inside them.
+function replaceTexPairs(text, replace, escapedExport = false) {
+    return text.replace(mathTokens, (match, ticks, escapedInline, escapedBlock, inline, block, offset) => {
+        const escaped = escapedInline ?? escapedBlock;
+        if (escaped !== undefined) {
+            if (!escapedExport || !escaped.trim()) return match;
+            const source = escaped.trim().replace(/\\([!-/:-@[-`{-~])/g, "$1");
+            return replace(source, escapedBlock !== undefined, offset, match);
+        }
+        const source = (inline ?? block)?.trim();
+        return source ? replace(source, block !== undefined, offset, match) : match;
+    });
+}
+
+function inlineTex(source) {
+    // Lute's currency guard can reject an inline opening dollar before a digit.
+    return /^\d/.test(source) ? "{" + source + "}" : source;
+}
+
+function normalizeMathMarkdown(markdown) {
+    if (!texOpening.test(markdown)) return markdown;
+    const escapedExport = escapedTexExport.test(markdown);
+    const lines = markdown.split("\n");
+    const output = [];
+    let closingFence = null;
+    for (let i = 0; i < lines.length; i++) {
+        // Carry a list item's indentation and quote markers onto new block lines.
+        const [, indent, list, body] = /^((?: {0,3}> ?)*[ \t]*)((?:(?:[-*+]|\d+[.)])[ \t]+)?)(.*)$/s.exec(lines[i]);
+        if (closingFence) {
+            if (closingFence.test(body)) closingFence = null;
+            output.push(lines[i]);
+            continue;
+        }
+        const open = body.match(fence);
+        if (open || body.trim() === "$$") {
+            closingFence = open ? new RegExp("^" + open[2][0] + "{" + open[2].length + ",}\\s*$") : /^\$\$\s*$/;
+            output.push(lines[i]);
+            continue;
+        }
+        if (!body.trim() || /(?: {4}|\t)$/.test(indent)) {
+            output.push(lines[i]);
+            continue;
+        }
+        const continuation = indent + " ".repeat(list.length);
+        const paragraph = [body];
+        let end = i + 1;
+        for (; end < lines.length && lines[end].startsWith(continuation); end++) {
+            const next = lines[end].slice(continuation.length);
+            if (!next.trim() || /^ {0,3}(?:>|#{1,6}\s|[-*+]\s|\d+[.)]\s)/.test(next) ||
+                fence.test(next) || next.trim() === "$$") break;
+            paragraph.push(next);
+        }
+        const text = paragraph.join("\n");
+        const converted = replaceTexPairs(text, (source, display, offset, match) => {
+            const end = offset + match.length;
+            if (!display) return "$" + inlineTex(source) + "$" + (/^\d/.test(text[end] || "") ? " " : "");
+            const before = offset === 0 ? "" : text[offset - 1] === "\n" ? "\n" : "\n\n";
+            const after = end === text.length ? "" : text[end] === "\n" ? "\n" : "\n\n";
+            return before + "$$\n" + source + "\n$$" + after;
+        }, escapedExport);
+        output.push(indent + list + converted.split("\n").join("\n" + continuation));
+        i = end - 1;
+    }
+    return output.join("\n");
+}
+
 function normalizeMarkdown(markdown, missing) {
     const text = markdown.replace(/\r\n?/g, "\n");
     const lines = text.split("\n");
@@ -428,7 +511,7 @@ function normalizeMarkdown(markdown, missing) {
     if (kind && !lines.some(line => fence.test(line)) && !/\n#{1,6}\s/.test(output)) {
         return "```" + kind + "\n" + output.trim() + "\n```";
     }
-    return output;
+    return normalizeMathMarkdown(output);
 }
 
 function templateFor(html) {
@@ -502,15 +585,81 @@ function mermaidPre(source) {
     return pre;
 }
 
+function mathElement(source, display) {
+    // Lute imports a span/div carrying data-math as inline/block TeX.
+    const el = document.createElement(display ? "div" : "span");
+    el.className = display ? "math-display" : "math-inline";
+    el.dataset.math = display ? source : inlineTex(source);
+    el.textContent = source;
+    return el;
+}
+
+function prepareMath(fragment) {
+    let changed = false;
+    for (const el of fragment.querySelectorAll('[data-math], annotation[encoding="application/x-tex" i]')) {
+        if (!fragment.contains(el) || el.closest("pre, code")) continue;
+        const source = (el.getAttribute("data-math") ?? el.textContent).trim();
+        if (!source) continue;
+        const display = el.closest('.katex-display, .math-display, [data-math-style="display"], math[display="block"]');
+        const root = display?.closest(".katex-display, .math-display, [data-math]") ||
+            el.closest("[data-math], .katex") || el.closest("math") || el;
+        root.replaceWith(mathElement(source, !!display || root.localName === "div"));
+        changed = true;
+    }
+    // HTML2Md escapes literal backslashes in ordinary HTML text. Mark any
+    // complete TeX pairs before that conversion, retaining headings and lists.
+    const walker = document.createTreeWalker(fragment, NodeFilter.SHOW_TEXT);
+    const escapedExport = escapedTexExport.test(fragment.textContent);
+    const ranges = [];
+    while (walker.nextNode()) {
+        const node = walker.currentNode;
+        if (!texOpening.test(node.data) || node.parentElement?.closest("pre, code, math, .katex, [data-math], script, style")) continue;
+        // Browser selections may encode line breaks inside a formula as <br>.
+        // Record DOM ranges so breaks outside the matched pairs stay intact.
+        let text = node.data;
+        const runs = [{node, start: 0}];
+        let last = node;
+        while (last.nextSibling?.localName === "br" && last.nextSibling.nextSibling?.nodeType === Node.TEXT_NODE) {
+            last = last.nextSibling.nextSibling;
+            runs.push({node: last, start: text.length + 1});
+            text += "\n" + last.data;
+        }
+        walker.currentNode = last;
+        replaceTexPairs(text, (source, display, offset, match) => {
+            const end = offset + match.length;
+            const firstRun = runs.findLast(run => run.start <= offset);
+            const lastRun = runs.findLast(run => run.start < end);
+            const range = document.createRange();
+            range.setStart(firstRun.node, offset - firstRun.start);
+            range.setEnd(lastRun.node, end - lastRun.start);
+            ranges.push({range, source, display});
+            return match;
+        }, escapedExport);
+    }
+    for (const {range, source, display} of ranges.reverse()) {
+        range.deleteContents();
+        range.insertNode(mathElement(source, display));
+    }
+    return changed || ranges.length > 0;
+}
+
 function richMarkdown(html, capture, lute, plain) {
-    if (!/<(?:svg|pre)\b|mermaid|data:image\/svg\+xml|cm-content/i.test(html)) return "";
+    const hasMath = mathHTML.test(html);
+    if (!hasMath && !/<(?:svg|pre)\b|mermaid|data:image\/svg\+xml|cm-content/i.test(html)) return "";
     const template = templateFor(html);
+    const convertedMath = hasMath && prepareMath(template.content);
     const diagrams = diagramsIn(template.content);
     const images = Array.from(template.content.querySelectorAll("img"));
+    const mathInSource = capture?.markdown === plain && mathMarkdown.test(plain);
+    if (mathInSource && !diagrams.length && !images.length &&
+        !template.content.querySelector("pre, [data-mermaid-source], .mermaid, .cm-content") && !chartSelector.test(plain)) return plain;
     const {sources, hasBody} = markdownDiagrams(plain);
     const previews = new Set();
     diagrams.forEach(svg => { if (mermaidPreview(svg)) previews.add(svg); });
-    let changed = false;
+    // A browser selection's plain text loses the backticks around code samples.
+    const hasMathExample = hasMath && Array.from(template.content.querySelectorAll("pre, code"))
+        .some(el => texOpening.test(el.textContent));
+    let changed = convertedMath || hasMathExample;
     for (const img of images) {
         const src = img.getAttribute("src");
         const xml = src && svgDataSource(src);
@@ -526,7 +675,7 @@ function richMarkdown(html, capture, lute, plain) {
     // Both clipboard representations follow document order. Replace each preview
     // independently so reversed arrows or repeated node names remain distinct.
     if (sources.length && slots.length === sources.length && !chartSelector.test(plain)) {
-        if (hasBody && previews.size === diagrams.length + images.length) return plain;
+        if (hasBody && previews.size === diagrams.length + images.length && (!convertedMath || mathInSource)) return plain;
         const existingCode = Array.from(template.content.querySelectorAll("pre, .cm-content, [data-mermaid-source]"))
             .filter(el => !el.parentElement?.closest("pre, .cm-content, [data-mermaid-source]") && !el.querySelector(".cm-gap"))
             .map(el => (el.dataset.mermaidSource || codeText(el)).trim());
@@ -540,7 +689,7 @@ function richMarkdown(html, capture, lute, plain) {
         });
         changed = true;
     } else if (sources.length && !diagrams.length && !images.length && capture?.markdown === plain &&
-        !chartSelector.test(plain)) return plain;
+        !convertedMath && !chartSelector.test(plain)) return plain;
     for (const el of template.content.querySelectorAll("[data-mermaid-source], .mermaid:not(pre):not(code), .cm-content")) {
         if (!template.content.contains(el)) continue;
         if (el.querySelector(".cm-gap") || el.closest("pre")) continue;
@@ -712,12 +861,14 @@ module.exports = class ChatGPTMarkdown extends Plugin {
             if (!clipboard || clipboard.files.length || clipboard.types.includes("text/siyuan")) return;
             const html = clipboard.getData("text/html");
             const markdown = clipboard.getData("text/markdown");
+            const hasMath = mathHTML.test(html);
             const fragment = /<svg[\s>]|data:image\/svg\+xml|data-mermaid-source|\bmermaid\b|cm-content/i.test(html) && templateFor(html).content;
             const hasDiagramHTML = fragment && (diagramsIn(fragment).length ||
                 fragment.querySelector('img[src^="data:image/svg+xml" i],[data-mermaid-source],.cm-content,.mermaid,[class*=language-mermaid],[data-language=mermaid]'));
-            if (hasDiagramHTML || hasMermaidSource(markdown)) this.originals.set(editor, {
-                html: hasDiagramHTML ? html : "", markdown, time: Date.now(),
-                text: clipboard.getData("text/plain").replace(/\r\n?/g, "\n")
+            const useMarkdown = markdown && (mathMarkdown.test(markdown) || hasMermaidSource(markdown));
+            if (hasMath || hasDiagramHTML || useMarkdown) this.originals.set(editor, {
+                html: hasDiagramHTML || hasMath ? html : "", markdown: useMarkdown ? markdown : "", time: Date.now(),
+                text: clipboard.getData("text/plain").replace(/\r\n?|\u2028|\u2029/g, "\n")
             });
         };
         this.paste = event => {
@@ -729,10 +880,10 @@ module.exports = class ChatGPTMarkdown extends Plugin {
             const anchor = window.getSelection()?.anchorNode;
             const target = anchor?.nodeType === Node.ELEMENT_NODE ? anchor : anchor?.parentElement;
             if (target?.closest('[data-type="NodeCodeBlock"], [data-type~="code"], pre, textarea, input')) return;
-            const plain = (textPlain || "").replace(/\r\n?/g, "\n");
+            const plain = (textPlain || "").replace(/\r\n?|\u2028|\u2029/g, "\n");
             const capture = raw && raw.text === plain && Date.now() - raw.time < 5000 ? raw : null;
             try {
-                const original = capture?.markdown && hasMermaidSource(capture.markdown) ? capture.markdown : plain;
+                const original = capture?.markdown || plain;
                 const rich = richMarkdown(capture?.html || textHTML || "", capture, protyle.lute, original);
                 const pending = [];
                 const register = this.reviewed && ((fragment, fallback, chart) => {
